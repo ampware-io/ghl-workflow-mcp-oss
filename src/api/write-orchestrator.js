@@ -7,9 +7,12 @@
  *   3. createWorkflow / updateWorkflow                     // Phase 17, unchanged
  *   4. Compose response envelope: { ...workflow, partial, skippedActions, warnings }
  *
- * Force-draft policy (D-04 — refines SPEC #3): only HARD-class skips
- * (unknown-type, malformed-if-else) force status='draft'. SOFT class
- * (malformed-shape-stripped) honors caller's input status. WARN never forces.
+ * HARD-class skips (unknown-type, malformed-if-else, malformed-shape-rejected):
+ *   - create saves what survived, with status forced to 'draft' (D-04)
+ *   - update is refused as a whole, before any GHL call, so a live workflow
+ *     never loses a step or trigger
+ * SOFT class (malformed-shape-stripped) honors caller's input status. WARN
+ * never forces.
  *
  * Catches expander throws (err.class === 'malformed-if-else') and converts
  * into a skippedActions entry with the malformed if_else dropped from the
@@ -25,7 +28,7 @@ import { expandIfElse } from '../utils/action-expander.js';
 import { createWorkflow, updateWorkflow } from './write-workflows.js';
 
 /**
- * HARD-class set used by the force-draft policy (D-04). Exported so Plan 06's
+ * HARD-class set: forces draft on create (D-04), refuses an update. Exported so Plan 06's
  * EOI regression test and Plan 05's status-policy unit tests share the same
  * literal set.
  */
@@ -77,8 +80,6 @@ export async function orchestratedCreate(apiClient, params, registry) {
  */
 export async function orchestratedUpdate(apiClient, params, registry) {
   const { workflowId, ...changes } = params;
-  const inputStatus = changes.status ?? undefined; // undefined = "leave alone"
-
   // Only run shape pipeline on actions/triggers that were supplied.
   // updateWorkflow accepts partial change sets; if actions/triggers omitted,
   // skip validation/expansion for them entirely.
@@ -92,13 +93,11 @@ export async function orchestratedUpdate(apiClient, params, registry) {
       registry,
     );
 
+  assertNothingDropped(skippedActions, warnings);
+
   const updatedChanges = { ...changes };
   if (willValidateActions) updatedChanges.actions = sanitizedActions;
   if (willValidateTriggers) updatedChanges.triggers = sanitizedTriggers;
-  if (inputStatus !== undefined) {
-    updatedChanges.status = decideFinalStatus(inputStatus, skippedActions);
-  }
-
   const workflow = await updateWorkflow(apiClient, workflowId, updatedChanges);
   return composeResponse(workflow, skippedActions, warnings);
 }
@@ -140,40 +139,50 @@ function runPipeline(actions, triggers, registry) {
 }
 
 /**
- * Try expandIfElse; on err.class === 'malformed-if-else', drop the offending
- * outer if_else, append a skippedActions entry, and retry on the trimmed input.
- * Bounded retry to avoid infinite loops in pathological inputs (defensive).
+ * Expand one top-level action at a time, so a malformed-if-else throw drops
+ * (and names) the if_else that caused it. Each drop appends a skippedActions
+ * entry.
  */
 function expandWithRecovery(actions, skippedOut) {
-  let current = actions;
-  for (let i = 0; i <= current.length; i += 1) {
+  return actions.flatMap((action) => {
     try {
-      return expandIfElse(current);
+      return expandIfElse([action]);
     } catch (err) {
       if (err?.class !== 'malformed-if-else') throw err;
-      // Drop the FIRST scaffold-form if_else (recursion encountered the
-      // malformed one bottom-up; FIRST scaffold drop is the simplest
-      // deterministic recovery without re-entering the recursion logic).
-      const idx = current.findIndex((a) => isScaffoldIfElse(a));
-      if (idx === -1) throw err; // no scaffold to drop — re-raise
-      const dropped = current[idx];
       skippedOut.push({
         class: err.class, // forwarded from expander (D-03 contract)
         kind: 'action',
-        name: dropped.name ?? '(unnamed)',
+        name: action.name ?? '(unnamed)',
         type: 'if_else',
         reason: err.reason ?? err.message, // err.reason from expander; fall back to message
       });
-      current = current.filter((_, j) => j !== idx);
+      return [];
     }
-  }
-  return current;
+  });
 }
 
-function isScaffoldIfElse(a) {
-  if (!a || a.type !== 'if_else') return false;
-  if (a.nodeType === 'condition-node' || a.nodeType === 'branch-yes' || a.nodeType === 'branch-no') return false;
-  return Array.isArray(a.then) || Array.isArray(a.else);
+/**
+ * Refuse an update that would drop a step or trigger. The update replaces the
+ * whole list, so saving the survivors would delete the dropped item from the
+ * workflow, and forcing draft would switch a live automation off.
+ *
+ * @throws {Error} with .skippedActions, .warnings and .suggestion attached
+ */
+function assertNothingDropped(skippedActions, warnings) {
+  const hardDrops = skippedActions.filter((s) => HARD_CLASSES.has(s.class));
+  if (hardDrops.length === 0) return;
+
+  const bad = hardDrops.map((s) => `${s.kind} "${s.name}" (${s.reason})`).join('; ');
+  const err = new Error(
+    `update_workflow refused. Nothing was changed: no write was sent to GoHighLevel. Bad: ${bad}.`,
+  );
+  err.suggestion =
+    'Fix each item in skippedActions[]: use a type from the registry and supply the attributes ' +
+    'that type needs (for if_else, use the then/else scaffold). Then send the update again. ' +
+    'To remove a step on purpose, leave it out of the list.';
+  err.skippedActions = hardDrops;
+  err.warnings = warnings;
+  throw err;
 }
 
 /**
@@ -187,7 +196,7 @@ function isScaffoldIfElse(a) {
  *
  * Keys on HARD classes so a create that drops everything gets a loud, actionable
  * error naming the offending types. Called from orchestratedCreate ONLY —
- * orchestratedUpdate's empty-actions is a legitimate "delete all steps" op.
+ * orchestratedUpdate has its own, stricter check (assertNothingDropped).
  *
  * @param {Array<object>} inputActions - caller-supplied actions (pre-pipeline)
  * @param {Array<object>} sanitizedActions - survivors after validate+expand
