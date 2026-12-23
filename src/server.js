@@ -352,7 +352,7 @@ export function createServer(cdp, state, launcher) {
         '',
         'Connection first: if Chrome is not connected, call `launch_chrome` (or `test_connection` if Chrome is already running with the debug port).',
         '',
-        'Writes (create_workflow, update_workflow, patch_workflow) are checked by a strict shape validator. Action and trigger types must be from the enums in each tool schema. Malformed steps are dropped and reported in skippedActions[] / warnings[]; when that happens the workflow is saved as a draft.',
+        'Writes (create_workflow, update_workflow, patch_workflow) are checked by a strict shape validator. Action and trigger types must be from the enums in each tool schema. Bad steps are reported in skippedActions[] / warnings[]. Unknown types, malformed if/else and malformed sms, email, update_contact_field and internal_create_opportunity steps are never saved by create or update: create_workflow leaves them out and saves a draft, update_workflow refuses the whole update and changes nothing. patch_workflow also refuses some of these (see its description). Other malformed steps are saved with their settings reset to defaults. Steps inside then/else branches are not checked.',
         '',
         DOCS_MCP_HINT,
       ].join('\n'),
@@ -824,7 +824,7 @@ export function createServer(cdp, state, launcher) {
   server.registerTool(
     'create_workflow',
     {
-      description: 'Create a new workflow. Action and trigger types must come from the enums in this schema. Use the then/else scaffold for if_else conditions; the verbose three-sibling form is also accepted. Salvage decisions surface in skippedActions[] (HARD drops) and warnings[] (advisory). When any HARD drop occurs, status is forced to draft. ' + DOCS_MCP_HINT + '',
+      description: 'Create a new workflow. Action and trigger types must come from the enums in this schema. Use the then/else scaffold for if_else conditions; the verbose three-sibling form is also accepted. Problems surface in skippedActions[] and warnings[] (advisory). A HARD drop (unknown type, malformed if/else, or malformed sms / email / update_contact_field / internal_create_opportunity) leaves that item out and forces status to draft; if every action is dropped, nothing is created. Other malformed items are saved with settings reset to defaults. Steps inside then/else branches are not checked. ' + DOCS_MCP_HINT + '',
       annotations: { destructiveHint: true },
       inputSchema: z.object({
         name: z.string().min(1)
@@ -849,7 +849,7 @@ export function createServer(cdp, state, launcher) {
           // `attributes` before any JS runs, dropping the nested conditions.
         }).passthrough()).optional().describe('Triggers to add. Omit for a triggerless workflow.'),
         actions: z.array(z.object({
-          type: z.string().min(1).describe('Action type — should be one of the registry action types. Unknown types are dropped with a warning by the shape validator.'),
+          type: z.string().min(1).describe('Action type — should be one of the registry action types. Unknown types are left out and the workflow is saved as a draft.'),
           name: z.string().describe('Human-readable step name'),
           attributes: z.record(z.unknown()).optional().describe('Action-specific configuration (varies by type)'),
           // Phase 17 D-01 passthrough: lets caller-supplied wiring fields (next, nodeType, parent,
@@ -897,7 +897,7 @@ export function createServer(cdp, state, launcher) {
   server.registerTool(
     'update_workflow',
     {
-      description: 'Update an existing workflow with partial changes. Action and trigger types must come from the enums in this schema. Use the then/else scaffold for if_else; verbose three-sibling form also accepted. Pass only fields you want to change. Salvage decisions surface in skippedActions[] and warnings[]. When any HARD drop occurs, status is forced to draft. ' + DOCS_MCP_HINT + '',
+      description: 'Update an existing workflow with partial changes. Action and trigger types must come from the enums in this schema. Use the then/else scaffold for if_else; verbose three-sibling form also accepted. Pass only fields you want to change. If any action or trigger would be dropped (unknown type, malformed if/else, or malformed sms / email / update_contact_field / internal_create_opportunity), the whole update is refused and nothing is changed, whatever status was passed; skippedActions[] says what to fix. Other malformed items are saved with settings reset to defaults, at the requested or current status. Steps inside then/else branches are not checked. ' + DOCS_MCP_HINT + '',
       annotations: { destructiveHint: true },
       inputSchema: z.object({
         workflowId: z.string().min(1)
@@ -907,7 +907,7 @@ export function createServer(cdp, state, launcher) {
         status: z.enum(['draft', 'published']).optional()
           .describe('New workflow status'),
         actions: z.array(z.object({
-          type: z.string().min(1).describe('Action type — should be one of the registry action types. Unknown types are dropped with a warning by the shape validator.'),
+          type: z.string().min(1).describe('Action type — should be one of the registry action types. An unknown type refuses the whole update.'),
           name: z.string().describe('Step name'),
           attributes: z.record(z.unknown()).optional().describe('Action-specific configuration'),
           id: z.string().optional().describe('Existing action ID to preserve. Omit for new actions.'),
@@ -961,6 +961,10 @@ export function createServer(cdp, state, launcher) {
       } catch (err) {
         const errorResponse = { status: 'error', error: err.message };
         if (err.suggestion) errorResponse.suggestion = err.suggestion;
+        if (err.skippedActions) {
+          errorResponse.skippedActions = err.skippedActions;
+          errorResponse.warnings = err.warnings ?? [];
+        }
         return {
           content: [{ type: 'text', text: JSON.stringify(errorResponse, null, 2) }],
           isError: true,
@@ -1130,7 +1134,7 @@ export function createServer(cdp, state, launcher) {
   server.registerTool(
     'patch_workflow',
     {
-      description: 'Apply an ordered list of patch operations to a workflow with deterministic server-side pointer rewiring. Ops: insert_after / update_step / delete_step / move / rewire_step (plus add_trigger / update_trigger / remove_trigger). Param roles — step_id = the SUBJECT the op acts on (update_step/delete_step/move/rewire_step); after_step_id = the ANCHOR to position after (insert_after/move); next = the target pointer for rewire_step (a step ID or null to terminate); trigger_id = the subject trigger. insert_after also accepts step_id as an alias for after_step_id. rewire_step overwrites a non-branched step scalar next in place (no splice, no reorder) — it does NOT validate for cycles or orphaned downstream steps; the caller owns flow correctness. All-or-nothing: any op failure aborts before any GHL write. Detects external workflow changes via the version field. Use after read_workflow_outline + read_workflow_step. For whole-workflow rewrites or branched-step splices, fall back to update_workflow. ' + DOCS_MCP_HINT,
+      description: 'Apply an ordered list of patch operations to a workflow with deterministic server-side pointer rewiring. Ops: insert_after / update_step / delete_step / move / rewire_step (plus add_trigger / update_trigger / remove_trigger). Param roles — step_id = the SUBJECT the op acts on (update_step/delete_step/move/rewire_step); after_step_id = the ANCHOR to position after (insert_after/move); next = the target pointer for rewire_step (a step ID or null to terminate); trigger_id = the subject trigger. insert_after also accepts step_id as an alias for after_step_id. rewire_step overwrites a non-branched step scalar next in place (no splice, no reorder) — it does NOT validate for cycles or orphaned downstream steps; the caller owns flow correctness. All-or-nothing: any op failure aborts before any GHL write. Also refused before any write: a new or retyped step with an unknown type, a new or edited if_else in the wrong shape, and any malformed sms / email / update_contact_field / internal_create_opportunity step in the workflow. Other attribute shapes and triggers are not checked. Detects external workflow changes via the version field. Use after read_workflow_outline + read_workflow_step. For whole-workflow rewrites or branched-step splices, fall back to update_workflow. ' + DOCS_MCP_HINT,
       annotations: { destructiveHint: true },
       inputSchema: z.object({
         workflowId: z.string().min(1).describe('Workflow ID (from list_workflows)'),
@@ -1363,11 +1367,25 @@ export function createServer(cdp, state, launcher) {
         const rejected = shapeValidation.skippedActions.filter(
           (s) => s.class === 'malformed-shape-rejected',
         );
+        // The other hard classes are checked only on steps this patch adds or
+        // edits: a live workflow may already hold types the registry lacks, and
+        // those must not block unrelated edits.
+        const liveById = new Map(liveActions.map((a) => [a.id, a]));
+        const touched = (updateArgs.actions ?? []).filter((a) => {
+          const before = liveById.get(a.id);
+          if (!before || before.type !== a.type) return true;
+          return a.type === 'if_else' && JSON.stringify(before.attributes) !== JSON.stringify(a.attributes);
+        });
+        rejected.push(
+          ...validateActionShapes(touched, [], registry).skippedActions.filter(
+            (s) => s.class === 'unknown-type' || s.class === 'malformed-if-else',
+          ),
+        );
         if (rejected.length > 0) {
           const rejectedTypes = [...new Set(rejected.map((s) => s.type))].join(', ');
           const rejectResponse = {
             status: 'error',
-            error: `patch rejected: malformed action shape(s) for type(s): ${rejectedTypes}. See src/registry/action-shapes.json for the canonical shape. ${DOCS_MCP_HINT}`,
+            error: `patch rejected, nothing was changed: unknown or malformed step(s) of type(s): ${rejectedTypes}. Fix the step(s) in skippedActions[] and send the patch again. ${DOCS_MCP_HINT}`,
             skippedActions: rejected,
           };
           return {

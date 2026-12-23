@@ -504,6 +504,25 @@ describe('no licence or preflight gating', () => {
   });
 });
 
+describe('update_workflow refusal response', () => {
+  it('returns isError with the bad steps in skippedActions and makes no GHL call', async () => {
+    // Sentinel apiClient: any GHL call would throw "... is not a function".
+    const server = createServer(createMocks().cdp, createConnectedState(), createFakeLauncher());
+    const res = await server._registeredTools.update_workflow.handler(
+      { workflowId: 'wf-1', actions: [{ type: 'frobnicate', name: 'Bad' }] },
+      {},
+    );
+    assert.equal(res.isError, true);
+    const body = JSON.parse(res.content[0].text);
+    assert.equal(body.status, 'error');
+    assert.match(body.error, /Nothing was changed/);
+    assert.ok(body.suggestion);
+    assert.deepEqual(body.warnings, []);
+    assert.equal(body.skippedActions[0].class, 'unknown-type');
+    assert.equal(body.skippedActions[0].name, 'Bad');
+  });
+});
+
 // =============================================================================
 // Phase 13.4 — read_workflow_outline + read_workflow_step (free)
 // =============================================================================
@@ -795,6 +814,53 @@ describe('Phase 13.4: patch_workflow tool (paid)', () => {
     const parsed = JSON.parse(response.content[0].text);
     assert.equal(parsed._id, WORKFLOW_ID);
     assert.ok(Array.isArray(parsed.actions) || Array.isArray(parsed.workflowData?.templates));
+  });
+
+  async function runPatch(operations, live = () => linearWorkflow({ version: 1 })) {
+    await workflowCache.write(WORKFLOW_ID, live());
+    const apiClient = {
+      getLocationId: () => 'loc1',
+      getWriteContext: async () => ({ companyId: 'co', locationId: 'loc1' }),
+      get: mock.fn(async (path) => (path.includes('/trigger?') ? { triggers: [] } : live())),
+      put: mock.fn(async () => ({})),
+      post: mock.fn(async () => ({})),
+      delete: mock.fn(async () => ({})),
+    };
+    const state = { tokenManager: { getToken: async () => 'tok' }, apiClient, locationId: 'loc1' };
+    const server = createServer(createMocks().cdp, state, createFakeLauncher());
+    const response = await server._registeredTools['patch_workflow'].handler(
+      { workflowId: WORKFLOW_ID, operations }, {});
+    const writes = apiClient.put.mock.callCount() + apiClient.post.mock.callCount() + apiClient.delete.mock.callCount();
+    return { response, writes };
+  }
+
+  const refusedOps = {
+    'insert of an unknown type': { op: 'insert_after', after_step_id: 'S1', step: { type: 'frobnicate', name: 'Bad' } },
+    'retype to an unknown type': { op: 'update_step', step_id: 'S2', patch: { type: 'frobnicate' } },
+    'insert of a wrong-shaped if_else': { op: 'insert_after', after_step_id: 'S1', step: { type: 'if_else', name: 'Bad', attributes: { conditions: [] } } },
+    'insert of a malformed sms': { op: 'insert_after', after_step_id: 'S1', step: { type: 'sms', name: 'Bad', attributes: {} } },
+  };
+  for (const [label, op] of Object.entries(refusedOps)) {
+    for (const status of ['draft', 'published']) {
+      it(`refuses ${label} on a ${status} workflow with no write`, async () => {
+        const { response, writes } = await runPatch([op], () => linearWorkflow({ version: 1, status }));
+        assert.equal(response.isError, true);
+        assert.equal(JSON.parse(response.content[0].text).skippedActions.length, 1);
+        assert.equal(writes, 0);
+      });
+    }
+  }
+
+  it('an unknown type already in the live workflow does not block editing another step', async () => {
+    const live = () => {
+      const wf = linearWorkflow({ version: 1 });
+      wf.workflowData.templates[0].type = 'type_missing_from_registry';
+      return wf;
+    };
+    const { response, writes } = await runPatch(
+      [{ op: 'update_step', step_id: 'S2', patch: { attributes: { subject: 'new' } } }], live);
+    assert.notEqual(response.isError, true, response.content[0].text);
+    assert.ok(writes > 0);
   });
 
   it('drift detection: cached version v1 + live version v2 returns workflow_changed_externally (no GHL write)', async () => {

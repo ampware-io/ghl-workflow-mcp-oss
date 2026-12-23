@@ -4,7 +4,7 @@ An open-source [Model Context Protocol](https://modelcontextprotocol.io) server 
 
 It needs no API key and no marketplace app install. The server attaches to a Chrome window over the DevTools protocol, picks up the session token GoHighLevel already holds, and calls the same endpoints the workflow builder uses.
 
-> **Status: 0.1.0, early release.** The write tools check every step against a strict shape validator before anything is saved, but always review a workflow in the GHL builder before you publish it.
+> **Status: 0.1.0, early release.** The write tools run a shape validator before saving, but it does not catch everything (see [How writes are validated](#how-writes-are-validated)). Always review a workflow in the GHL builder before you publish it.
 
 ## What you get
 
@@ -89,12 +89,20 @@ google-chrome --remote-debugging-port=49222 --user-data-dir="$HOME/.ghl-wkfl-mcp
 
 ## How writes are validated
 
-Every action and trigger in a create, update or patch goes through a strict shape validator (`src/utils/action-shape-validator.js`). It checks each step against the registry in `src/registry/action-shapes.json`:
+`create_workflow` and `update_workflow` check actions and triggers against the registry in `src/registry/action-shapes.json` (`src/utils/action-shape-validator.js`). Problems are listed in `skippedActions[]`, with a reason, and advisory notes go in `warnings[]`.
 
-- Unknown step types are dropped, never sent.
-- Steps whose attributes don't match the expected shape are dropped.
-- Anything dropped is listed in `skippedActions[]`, with a reason, and advisory notes go in `warnings[]`.
-- If anything was dropped, the workflow is saved as a **draft**, so a half-built workflow is never published.
+**Bad enough to drop:** unknown types, if/else steps that put `attributes.conditions` outside the `then` / `else` form or mix the two forms, and malformed `sms`, `email`, `update_contact_field` and `internal_create_opportunity` steps.
+
+- `create_workflow` leaves them out and saves the workflow as a **draft**. If every action is bad, nothing is created.
+- `update_workflow` refuses the whole update and writes nothing, whatever status you pass. A live workflow is left as it was.
+
+**Other malformed steps and triggers** (for types with a captured shape) are **kept, with their settings reset to defaults**. This does not force a draft, so on an update a published workflow stays published. Check `skippedActions[]` after every write.
+
+**Not checked:** steps inside `then` / `else` branches. Types whose shape has not been captured are passed through with a warning.
+
+`patch_workflow` checks less. It refuses the patch, before writing, if it adds or retypes a step with an unknown type, adds or edits a wrong-shaped if/else, or if the workflow holds a malformed step of the four types above. It does not check other shapes or triggers.
+
+Refusing bad updates and patches is on `main` and is not in the `v0.1.1` tag used in the install commands above.
 
 The validator tells you a step is wrong. It does not tell you what every field means.
 

@@ -211,6 +211,27 @@ describe('orchestratedCreate — HARD drop forces draft (D-04)', () => {
   });
 });
 
+describe('orchestratedCreate — a malformed step still saves as draft', () => {
+  it('keeps the good step and forces draft', async () => {
+    const client = createMockWriteClient();
+    await orchestratedCreate(
+      client,
+      {
+        name: 'Half',
+        status: 'published',
+        actions: [
+          { type: 'sms', name: 'Keep', attributes: { message: 'hi' } },
+          { type: 'sms', name: 'Bad', attributes: {} },
+        ],
+        triggers: [],
+      },
+      REGISTRY,
+    );
+    assert.equal(client._calls.put[0].body.status, 'draft');
+    assert.equal(client._calls.put[0].body.workflowData.templates.length, 1);
+  });
+});
+
 describe('orchestratedCreate — expander throw recovery (malformed-if-else)', () => {
   it('catches mixed-form scaffold throw and converts to skippedActions entry', async () => {
     const client = createMockWriteClient();
@@ -259,16 +280,18 @@ describe('orchestratedUpdate — partial change sets', () => {
 
   it('runs validation when actions field IS supplied', async () => {
     const client = createMockWriteClient();
-    const r = await orchestratedUpdate(
-      client,
-      {
-        workflowId: 'wf-test-id',
-        actions: [{ type: 'frobnicate', name: 'X' }],
+    await assert.rejects(
+      () => orchestratedUpdate(
+        client,
+        { workflowId: 'wf-test-id', actions: [{ type: 'frobnicate', name: 'X' }] },
+        REGISTRY,
+      ),
+      (err) => {
+        assert.equal(err.skippedActions.length, 1);
+        assert.equal(err.skippedActions[0].class, 'unknown-type');
+        return true;
       },
-      REGISTRY,
     );
-    assert.equal(r.skippedActions.length, 1);
-    assert.equal(r.skippedActions[0].class, 'unknown-type');
   });
 });
 
@@ -406,21 +429,103 @@ describe('orchestratedCreate — regression actions persist into save PUT', () =
   });
 });
 
-describe('orchestratedUpdate — regression guard does NOT apply to update', () => {
-  it('update with only unknown actions does not throw (empty-actions = delete all steps)', async () => {
+const GOOD_STEP = { id: 's1', type: 'sms', name: 'Keep', attributes: { message: 'hi' } };
+
+function assertNoWrites(client) {
+  assert.equal(client.post.mock.callCount(), 0, 'no POST');
+  assert.equal(client.put.mock.callCount(), 0, 'no PUT');
+  assert.equal(client.delete.mock.callCount(), 0, 'no DELETE');
+}
+
+describe('orchestratedUpdate — refuses the whole update on any hard drop', () => {
+  const badSteps = {
+    'unknown type': [{ id: 's2', type: 'frobnicate', name: 'Bad', attributes: {} }, 'unknown-type'],
+    'malformed step': [{ id: 's2', type: 'sms', name: 'Bad', attributes: {} }, 'malformed-shape-rejected'],
+  };
+  for (const [label, [bad, expectedClass]] of Object.entries(badSteps)) {
+    for (const status of [undefined, 'draft', 'published']) {
+      it(`${label}, status ${status ?? 'not given'}: throws and writes nothing`, async () => {
+        const client = createMockWriteClient();
+        const params = { workflowId: 'wf-test-id', name: 'Renamed', actions: [GOOD_STEP, bad] };
+        if (status) params.status = status;
+        await assert.rejects(
+          () => orchestratedUpdate(client, params, REGISTRY),
+          (err) => {
+            assert.match(err.message, /Nothing was changed/);
+            assert.match(err.message, /"Bad"/);
+            assert.match(err.suggestion, /send the update again/);
+            assert.equal(err.skippedActions.length, 1);
+            assert.equal(err.skippedActions[0].class, expectedClass);
+            assert.equal(err.skippedActions[0].name, 'Bad');
+            return true;
+          },
+        );
+        assertNoWrites(client);
+      });
+    }
+  }
+
+  it('refuses when every supplied action is bad', async () => {
     const client = createMockWriteClient();
-    // The all-dropped guard is create-only. update with all-unknown actions must
-    // NOT throw — it degrades to the existing skippedActions behaviour.
+    await assert.rejects(() => orchestratedUpdate(
+      client,
+      { workflowId: 'wf-test-id', actions: [{ type: 'frobnicate', name: 'X' }] },
+      REGISTRY,
+    ));
+    assertNoWrites(client);
+  });
+
+  it('refuses on a bad trigger, so the existing trigger is not deleted', async () => {
+    const client = createMockWriteClient();
+    await assert.rejects(
+      () => orchestratedUpdate(
+        client,
+        { workflowId: 'wf-test-id', triggers: [{ id: 't1', type: 'nope', name: 'BadTrigger' }] },
+        REGISTRY,
+      ),
+      /trigger "BadTrigger"/,
+    );
+    assertNoWrites(client);
+  });
+
+  it('names the if/else that is actually broken, not the first one', async () => {
+    const client = createMockWriteClient();
+    await assert.rejects(
+      () => orchestratedUpdate(
+        client,
+        {
+          workflowId: 'wf-test-id',
+          actions: [
+            { type: 'if_else', name: 'Fine', then: [GOOD_STEP], else: [] },
+            { type: 'if_else', name: 'Broken', then: [{ type: 'if_else', nodeType: 'branch-yes', name: 'x' }], else: [] },
+          ],
+        },
+        REGISTRY,
+      ),
+      (err) => {
+        assert.deepEqual(err.skippedActions.map((s) => s.name), ['Broken']);
+        return true;
+      },
+    );
+    assertNoWrites(client);
+  });
+
+  it('a good update still writes', async () => {
+    const client = createMockWriteClient();
     const r = await orchestratedUpdate(
       client,
-      {
-        workflowId: 'wf-test-id',
-        actions: [{ type: 'frobnicate', name: 'X', attributes: {} }],
-      },
+      { workflowId: 'wf-test-id', actions: [GOOD_STEP] },
       REGISTRY,
     );
-    assert.equal(r.skippedActions.length, 1);
-    assert.equal(r.skippedActions[0].class, 'unknown-type');
+    assert.equal(r.partial, false);
+    assert.equal(client.put.mock.callCount(), 1);
+    assert.equal(client._calls.put[0].body.workflowData.templates.length, 1);
+  });
+
+  it('an empty actions list is still allowed (delete all steps)', async () => {
+    const client = createMockWriteClient();
+    await orchestratedUpdate(client, { workflowId: 'wf-test-id', actions: [] }, REGISTRY);
+    assert.equal(client.put.mock.callCount(), 1);
   });
 });
 
